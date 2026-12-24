@@ -16,6 +16,8 @@ const VERT_CHUNK: usize = 16384;
 const INDEX_CHUNK: usize = 256;
 const AIR_RECORD: usize = 39;
 const FLAG_INDEX_PACKED: u32 = 1;
+const FLAG_HAS_STAIN: u32 = 2;
+const FLAG_HAS_GLAZE: u32 = 4;
 const POS_CHUNK_STRIDE: usize = 24 + VERT_CHUNK * 6;
 const WRITER_QUEUE: usize = 4;
 const PAD: u8 = 0xa5;
@@ -73,6 +75,12 @@ struct Layout {
     indices_len: usize,
     air: usize,
     air_len: usize,
+    has_stain: bool,
+    stain: usize,
+    stain_len: usize,
+    has_glaze: bool,
+    glaze: usize,
+    glaze_len: usize,
     total_len: usize,
 }
 
@@ -94,6 +102,8 @@ impl Layout {
         index_count: usize,
         air_count: usize,
         packed_indices: bool,
+        has_stain: bool,
+        has_glaze: bool,
     ) -> SnowResult<Self> {
         let overflow = || invalid("snow frame exceeds format limits");
         let chunk_count = if vertex_count == 0 {
@@ -137,7 +147,23 @@ impl Layout {
         .ok_or_else(overflow)?;
         let air =
             align16(indices.checked_add(indices_len).ok_or_else(overflow)?).ok_or_else(overflow)?;
-        let total_len = air.checked_add(air_len).ok_or_else(overflow)?;
+        let air_end = air.checked_add(air_len).ok_or_else(overflow)?;
+        let (stain, stain_len, stain_end) = if has_stain {
+            let stain = align16(air_end).ok_or_else(overflow)?;
+            let stain_len = vertex_count.checked_mul(4).ok_or_else(overflow)?;
+            let total = stain.checked_add(stain_len).ok_or_else(overflow)?;
+            (stain, stain_len, total)
+        } else {
+            (air_end, 0, air_end)
+        };
+        let (glaze, glaze_len, total_len) = if has_glaze {
+            let glaze = align16(stain_end).ok_or_else(overflow)?;
+            let glaze_len = vertex_count;
+            let total = glaze.checked_add(glaze_len).ok_or_else(overflow)?;
+            (glaze, glaze_len, total)
+        } else {
+            (stain_end, 0, stain_end)
+        };
         Ok(Self {
             chunk_count,
             index_chunks,
@@ -154,6 +180,12 @@ impl Layout {
             indices_len,
             air,
             air_len,
+            has_stain,
+            stain,
+            stain_len,
+            has_glaze,
+            glaze,
+            glaze_len,
             total_len,
         })
     }
@@ -161,11 +193,17 @@ impl Layout {
 
 impl Layout {
     fn flags(&self) -> u32 {
+        let mut f = 0u32;
         if self.packed_indices {
-            FLAG_INDEX_PACKED
-        } else {
-            0
+            f |= FLAG_INDEX_PACKED;
         }
+        if self.has_stain {
+            f |= FLAG_HAS_STAIN;
+        }
+        if self.has_glaze {
+            f |= FLAG_HAS_GLAZE;
+        }
+        f
     }
 }
 
@@ -227,7 +265,7 @@ fn parse_header(bytes: &[u8]) -> SnowResult<(Header, Layout)> {
         return Err(corrupt(format!("unsupported .bsnow version {version}")));
     }
     let flags = read_u32(bytes, 12)?;
-    if flags & !FLAG_INDEX_PACKED != 0 {
+    if flags & !(FLAG_INDEX_PACKED | FLAG_HAS_STAIN | FLAG_HAS_GLAZE) != 0 {
         return Err(corrupt("unknown .bsnow flags"));
     }
     let frame = read_u32(bytes, 16)?;
@@ -265,6 +303,8 @@ fn parse_header(bytes: &[u8]) -> SnowResult<(Header, Layout)> {
         .try_into()
         .map_err(|_| corrupt("truncated .bsnow checksum"))?;
     let packed_indices = flags & FLAG_INDEX_PACKED != 0;
+    let has_stain = flags & FLAG_HAS_STAIN != 0;
+    let has_glaze = flags & FLAG_HAS_GLAZE != 0;
     if packed_indices && index_count == 0 {
         return Err(corrupt("packed .bsnow indices are empty"));
     }
@@ -273,6 +313,8 @@ fn parse_header(bytes: &[u8]) -> SnowResult<(Header, Layout)> {
         index_count as usize,
         air_count as usize,
         packed_indices,
+        has_stain,
+        has_glaze,
     )
     .map_err(|_| corrupt("invalid .bsnow layout"))?;
     if layout.chunk_count != chunk_count as usize {
@@ -722,9 +764,13 @@ fn encode_air(air_out: &mut [u8], air: &[AirborneSnow]) -> SnowResult<()> {
 
 pub fn encode(frame: &SnowFrame) -> SnowResult<Vec<u8>> {
     let mesh = &frame.mesh;
+    let has_stain = !mesh.stain.is_empty();
+    let has_glaze = !mesh.glaze.is_empty();
     if mesh.positions.len() != mesh.normals.len()
         || mesh.positions.len() != mesh.surface.len()
         || mesh.positions.len() != mesh.velocities.len()
+        || (has_stain && mesh.positions.len() != mesh.stain.len())
+        || (has_glaze && mesh.positions.len() != mesh.glaze.len())
     {
         return Err(invalid("snow mesh vertex arrays differ in length"));
     }
@@ -766,7 +812,14 @@ pub fn encode(frame: &SnowFrame) -> SnowResult<Vec<u8>> {
         .and_then(|v| index_len.checked_mul(2).and_then(|d| v.checked_add(d)))
         .ok_or_else(|| invalid("snow frame exceeds format limits"))?;
     let packed_indices = packed_possible && packed_indices_len < raw_indices_len;
-    let layout = Layout::new(vertex_len, index_len, air_count as usize, packed_indices)?;
+    let layout = Layout::new(
+        vertex_len,
+        index_len,
+        air_count as usize,
+        packed_indices,
+        has_stain,
+        has_glaze,
+    )?;
 
     let mut bytes = vec![0u8; layout.total_len];
     {
@@ -793,7 +846,30 @@ pub fn encode(frame: &SnowFrame) -> SnowResult<Vec<u8>> {
         let (indices_out, rest) = rest.split_at_mut(layout.indices_len);
         let (pad, rest) = rest.split_at_mut(gaps[4]);
         pad.fill(PAD);
-        let (air_out, _end) = rest.split_at_mut(layout.air_len);
+        let (air_out, rest) = rest.split_at_mut(layout.air_len);
+        let (stain_out, rest) = if layout.has_stain {
+            let gap = layout.stain - layout.air - layout.air_len;
+            let (pad, rest) = rest.split_at_mut(gap);
+            pad.fill(PAD);
+            let (stain_slice, rest) = rest.split_at_mut(layout.stain_len);
+            (Some(stain_slice), rest)
+        } else {
+            (None, rest)
+        };
+        let glaze_out = if layout.has_glaze {
+            let prev_end = if layout.has_stain {
+                layout.stain + layout.stain_len
+            } else {
+                layout.air + layout.air_len
+            };
+            let gap = layout.glaze - prev_end;
+            let (pad, rest) = rest.split_at_mut(gap);
+            pad.fill(PAD);
+            let (glaze_slice, _end) = rest.split_at_mut(layout.glaze_len);
+            Some(glaze_slice)
+        } else {
+            None
+        };
 
         {
             let mut position_chunks = positions_out.chunks_mut(POS_CHUNK_STRIDE);
@@ -865,6 +941,26 @@ pub fn encode(frame: &SnowFrame) -> SnowResult<Vec<u8>> {
 
         encode_indices(indices_out, &mesh.indices, &index_bases, &layout)?;
         encode_air(air_out, &frame.air)?;
+        if let Some(stain_out) = stain_out {
+            for (index, attributes) in mesh.stain.iter().enumerate() {
+                let base = index * 4;
+                for channel in 0..4 {
+                    let value = attributes[channel];
+                    if !value.is_finite() {
+                        return Err(invalid("non-finite mesh stain value"));
+                    }
+                    stain_out[base + channel] = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            }
+        }
+        if let Some(glaze_out) = glaze_out {
+            for (index, &value) in mesh.glaze.iter().enumerate() {
+                if !value.is_finite() {
+                    return Err(invalid("non-finite mesh glaze value"));
+                }
+                glaze_out[index] = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
 
         let checksum = checksum(&bytes[HEADER_SIZE..]);
         let digest: [u8; 16] = checksum.as_bytes()[..16]
@@ -922,6 +1018,22 @@ fn check_padding(bytes: &[u8], layout: &Layout) -> SnowResult<()> {
             layout.indices,
         ),
         (layout.indices.checked_add(layout.indices_len), layout.air),
+        (
+            layout.air.checked_add(layout.air_len),
+            if layout.has_stain {
+                layout.stain
+            } else {
+                layout.air + layout.air_len
+            },
+        ),
+        (
+            layout.stain.checked_add(layout.stain_len),
+            if layout.has_glaze {
+                layout.glaze
+            } else {
+                layout.stain + layout.stain_len
+            },
+        ),
     ];
     for (start, end) in ranges {
         let start = start.ok_or_else(|| corrupt("snow padding offset overflow"))?;
@@ -969,6 +1081,20 @@ pub fn decode(bytes: &[u8]) -> SnowResult<SnowFrame> {
     let velocities = velocities?;
     let indices = indices?;
     let air = air?;
+    let stain = if layout.has_stain {
+        decode_rgba8_section(bytes, layout.stain, layout.stain_len, vertex_count)?
+    } else {
+        Vec::new()
+    };
+    let glaze = if layout.has_glaze {
+        let raw = section(bytes, layout.glaze, layout.glaze_len)?;
+        if raw.len() != vertex_count {
+            return Err(corrupt("glaze section size mismatch"));
+        }
+        raw.iter().map(|&b| f32::from(b) / 255.0).collect()
+    } else {
+        Vec::new()
+    };
     if vertex_count == 0 {
         for axis in 0..3 {
             if h.min[axis].to_bits() != 0 || h.max[axis].to_bits() != 0 {
@@ -993,6 +1119,8 @@ pub fn decode(bytes: &[u8]) -> SnowResult<SnowFrame> {
             indices,
             surface,
             velocities,
+            stain,
+            glaze,
         },
         air,
     })
@@ -1125,6 +1253,39 @@ fn decode_normals(bytes: &[u8], layout: &Layout, vertex_count: usize) -> SnowRes
         result?;
     }
     Ok(normals)
+}
+
+fn decode_rgba8_section(
+    bytes: &[u8],
+    offset: usize,
+    len: usize,
+    vertex_count: usize,
+) -> SnowResult<Vec<[f32; 4]>> {
+    let raw_bytes = section(bytes, offset, len)?;
+    let (rows, rem) = raw_bytes.as_chunks::<4>();
+    if !rem.is_empty() || rows.len() != vertex_count {
+        return Err(corrupt("rgba8 section size mismatch"));
+    }
+    if vertex_count == 0 {
+        return Ok(Vec::new());
+    }
+    use rayon::prelude::*;
+    let chunk = par_chunk_size(vertex_count);
+    let mut out_vec = vec![[0f32; 4]; vertex_count];
+    out_vec
+        .par_chunks_mut(chunk)
+        .zip(rows.par_chunks(chunk))
+        .for_each(|(out, rows)| {
+            for (value, row) in out.iter_mut().zip(rows) {
+                *value = [
+                    f32::from(row[0]) / 255.0,
+                    f32::from(row[1]) / 255.0,
+                    f32::from(row[2]) / 255.0,
+                    f32::from(row[3]) / 255.0,
+                ];
+            }
+        });
+    Ok(out_vec)
 }
 
 fn decode_surface(bytes: &[u8], layout: &Layout, vertex_count: usize) -> SnowResult<Vec<[f32; 4]>> {
@@ -1850,6 +2011,8 @@ mod tests {
                     [0.5, 0.25, -0.125],
                     [10.0, 20.0, 30.0],
                 ],
+                stain: Vec::new(),
+                glaze: Vec::new(),
             },
             air: vec![AirborneSnow {
                 position: [1.0, 2.0, 3.0],
@@ -1971,6 +2134,8 @@ mod tests {
                 indices,
                 surface,
                 velocities,
+                stain: Vec::new(),
+                glaze: Vec::new(),
             },
             air: Vec::new(),
         };

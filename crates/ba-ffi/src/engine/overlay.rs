@@ -348,6 +348,13 @@ pub(crate) fn materialize_overlay_to_engine(
     overlay: &mut EngineOverlay,
     frame: u32,
 ) -> Result<bool> {
+    if let Some(doc) = overlay.doc.as_ref()
+        && !doc.film.liquids.is_empty()
+        && !doc.film.snow.is_empty()
+    {
+        crate::coupling::prepare_coupled_frame(doc, frame)
+            .map_err(|error| (BaStatus::Engine, format!("{error:#}")))?;
+    }
     if !overlay.has_liquids() {
         if !overlay.materialized_objects.is_empty() {
             let stale = std::mem::take(&mut overlay.materialized_objects);
@@ -669,6 +676,10 @@ fn append_overlay_snow(
     if doc.film.snow.is_empty() {
         return Ok(false);
     }
+    if !doc.film.liquids.is_empty() {
+        crate::coupling::prepare_coupled_frame(doc, frame)
+            .map_err(|error| (BaStatus::Engine, format!("{error:#}")))?;
+    }
     let camera_id = scene.render.camera;
     let camera = scene
         .entities
@@ -859,7 +870,7 @@ fn append_overlay_snow(
             mesh.tri_flags.fill(1);
         }
         let hashes = crate::scene::compute_mesh_hashes(&mesh);
-        let mut has_attribute = false;
+        let mut is_rain_film = false;
         for (attr_index, label, values) in &rain {
             if *attr_index != index {
                 continue;
@@ -890,7 +901,9 @@ fn append_overlay_snow(
                 },
             )
             .map_err(|error| (BaStatus::Engine, format!("{error:#}")))?;
-            has_attribute = true;
+            if matches!(*label, ".cycles.attr.rain_weight" | ".cycles.attr.wet_mask") {
+                is_rain_film = true;
+            }
         }
         let name = scene
             .resources
@@ -900,7 +913,7 @@ fn append_overlay_snow(
         let mut entity = ba_scene_graph::Entity::new(entity_id);
         entity.geometry = mesh_id;
         entity.name = name;
-        if has_attribute {
+        if is_rain_film {
             entity.visibility &= !32;
         }
         scene.entities.insert(entity_id, entity);
