@@ -13,13 +13,16 @@
 
 static BA_TLS const BaHostApi *BA_TLS_HOST = NULL;
 
+/* The table's slots differ between builds even at one ABI version. `ba` explains this status. */
+#define BA_HOTLOAD_OTHER_BUILD 100
+
 BA_HIDDEN int32_t ba_hotload_bind(uint64_t api_addr) {
   const BaHostApi *api = (const BaHostApi *)(uintptr_t)api_addr;
   if (!api) {
     return BA_INVALID_ARGUMENT;
   }
-  if (api->abi_version != BA_HOST_ABI_VERSION || api->struct_size < (uint32_t)sizeof(BaHostApi)) {
-    return BA_INVALID_HANDLE;
+  if (api->abi_version != BA_HOST_ABI_VERSION || api->struct_size != (uint32_t)sizeof(BaHostApi)) {
+    return BA_HOTLOAD_OTHER_BUILD;
   }
   BA_TLS_HOST = api;
   return BA_OK;
@@ -910,4 +913,70 @@ BA_HIDDEN BaStatus ba_scene_snow_contact(BaScene scene, uint32_t index, uint32_t
 }
 BA_HIDDEN BaStatus ba_snow_material(const char *name, BaSnowMaterial *out) {
   BA_REQ_API(); return BA_TLS_HOST->snow_material(name, out);
+}
+BA_HIDDEN BaStatus ba_scene_curves_uv(BaScene scene, const char *name, uint32_t mat, const float *xyz, const float *radius,
+    size_t count, const uint32_t *offsets, size_t strands, const float *surface_uv, uint32_t *id) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_curves_uv(scene, name, mat, xyz, radius, count, offsets, strands, surface_uv, id);
+}
+BA_HIDDEN BaStatus ba_curves_update(BaScene scene, uint32_t id, const float *xyz, const float *radius, size_t count) {
+  BA_REQ_API(); return BA_TLS_HOST->curves_update(scene, id, xyz, radius, count);
+}
+BA_HIDDEN BaStatus ba_curves_set_attribute(BaScene scene, uint32_t id, const char *name, uint32_t domain, uint32_t components,
+    const float *data, size_t count) {
+  BA_REQ_API(); return BA_TLS_HOST->curves_set_attribute(scene, id, name, domain, components, data, count);
+}
+BA_HIDDEN BaStatus ba_scene_curves_shape(BaScene scene, uint32_t shape, uint32_t subdivisions) {
+  BA_REQ_API(); return BA_TLS_HOST->scene_curves_shape(scene, shape, subdivisions);
+}
+BA_HIDDEN BaStatus ba_ext_root(const char *ext_id, uint8_t *out, size_t cap, size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->ext_root(ext_id, out, cap, out_len);
+}
+BA_HIDDEN BaStatus ba_ext_library(const char *library_id, uint8_t *out, size_t cap, size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->ext_library(library_id, out, cap, out_len);
+}
+BA_HIDDEN BaStatus ba_actor_bind(BaScene scene, const char *entity, const char *eval_id, const uint8_t *state,
+    size_t state_len, uint32_t *object) {
+  BA_REQ_API(); return BA_TLS_HOST->actor_bind(scene, entity, eval_id, state, state_len, object);
+}
+BA_HIDDEN BaStatus ba_actor_unbind(BaScene scene, const char *entity, uint32_t keep_parts) {
+  BA_REQ_API(); return BA_TLS_HOST->actor_unbind(scene, entity, keep_parts);
+}
+BA_HIDDEN BaStatus ba_actor_update(BaScene scene, const char *entity) {
+  BA_REQ_API(); return BA_TLS_HOST->actor_update(scene, entity);
+}
+BA_HIDDEN BaStatus ba_actor_parts(BaScene scene, const char *entity, uint32_t *ids, size_t cap, size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->actor_parts(scene, entity, ids, cap, out_len);
+}
+BA_HIDDEN BaStatus ba_actor_part(BaScene scene, const char *entity, const char *part, uint32_t *id) {
+  BA_REQ_API(); return BA_TLS_HOST->actor_part(scene, entity, part, id);
+}
+BA_HIDDEN BaStatus ba_actor_eval(BaScene scene, const char *entity, float frame, uint8_t *out, size_t cap, size_t *out_len) {
+  BA_REQ_API(); return BA_TLS_HOST->actor_eval(scene, entity, frame, out, cap, out_len);
+}
+BA_HIDDEN BaStatus ba_actor_channel_set(BaScene scene, const char *entity, const char *name, uint32_t kind, const float *v,
+    uint32_t id) {
+  BA_REQ_API(); return BA_TLS_HOST->actor_channel_set(scene, entity, name, kind, v, id);
+}
+BA_HIDDEN BaStatus ba_actor_channel_keys(BaScene scene, const char *entity, const char *name, uint32_t kind, const float *frames,
+    const float *values, const uint32_t *ids, size_t count, uint32_t interpolation) {
+  BA_REQ_API(); return BA_TLS_HOST->actor_channel_keys(scene, entity, name, kind, frames, values, ids, count, interpolation);
+}
+BA_HIDDEN BaStatus ba_actor_channel_get(BaScene scene, const char *entity, const char *name, float frame, BaChannelValue *out) {
+  BA_REQ_API(); return BA_TLS_HOST->actor_channel_get(scene, entity, name, frame, out);
+}
+BA_HIDDEN BaStatus ba_actor_channel_clear(BaScene scene, const char *entity, const char *name) {
+  BA_REQ_API(); return BA_TLS_HOST->actor_channel_clear(scene, entity, name);
+}
+BA_HIDDEN BaStatus ba_actor_apply(BaScene scene, const char *entity, const char *library_id, const char *item_id,
+    float frame, uint32_t flags) {
+  BA_REQ_API(); return BA_TLS_HOST->actor_apply(scene, entity, library_id, item_id, frame, flags);
+}
+BA_HIDDEN BaStatus ba_actor_bake(BaScene scene, const char *entity, const BaActorBake *options, const char *path_opt) {
+  BA_REQ_API(); return BA_TLS_HOST->actor_bake(scene, entity, options, path_opt);
+}
+BA_HIDDEN BaStatus ba_actor_bake_clear(BaScene scene, const char *entity) {
+  BA_REQ_API(); return BA_TLS_HOST->actor_bake_clear(scene, entity);
+}
+BA_HIDDEN BaStatus ba_actor_bake_info(BaScene scene, const char *entity, BaActorBakeInfo *out) {
+  BA_REQ_API(); return BA_TLS_HOST->actor_bake_info(scene, entity, out);
 }

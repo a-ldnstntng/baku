@@ -746,6 +746,137 @@ pub struct BaHostApi {
     pub scene_snow_stats: unsafe extern "C" fn(u64, u32, *mut BaSnowStats) -> BaStatus,
     pub scene_snow_contact: unsafe extern "C" fn(u64, u32, u32, *mut f32) -> BaStatus,
     pub snow_material: unsafe extern "C" fn(*const c_char, *mut BaSnowMaterial) -> BaStatus,
+    pub scene_curves_uv: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        u32,
+        *const f32,
+        *const f32,
+        usize,
+        *const u32,
+        usize,
+        *const f32,
+        *mut u32,
+    ) -> BaStatus,
+    pub curves_update: unsafe extern "C" fn(
+        u64,
+        u32,
+        *const f32,
+        *const f32,
+        usize,
+    ) -> BaStatus,
+    pub curves_set_attribute: unsafe extern "C" fn(
+        u64,
+        u32,
+        *const c_char,
+        u32,
+        u32,
+        *const f32,
+        usize,
+    ) -> BaStatus,
+    pub scene_curves_shape: extern "C" fn(
+        u64,
+        u32,
+        u32,
+    ) -> BaStatus,
+    pub ext_root: unsafe extern "C" fn(
+        *const c_char,
+        *mut u8,
+        usize,
+        *mut usize,
+    ) -> BaStatus,
+    pub ext_library: unsafe extern "C" fn(
+        *const c_char,
+        *mut u8,
+        usize,
+        *mut usize,
+    ) -> BaStatus,
+    pub actor_bind: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        *const c_char,
+        *const u8,
+        usize,
+        *mut u32,
+    ) -> BaStatus,
+    pub actor_unbind: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        u32,
+    ) -> BaStatus,
+    pub actor_update: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+    ) -> BaStatus,
+    pub actor_parts: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        *mut u32,
+        usize,
+        *mut usize,
+    ) -> BaStatus,
+    pub actor_part: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        *const c_char,
+        *mut u32,
+    ) -> BaStatus,
+    pub actor_eval: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        f32,
+        *mut u8,
+        usize,
+        *mut usize,
+    ) -> BaStatus,
+    pub actor_channel_set: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        *const c_char,
+        u32,
+        *const f32,
+        u32,
+    ) -> BaStatus,
+    pub actor_channel_keys: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        *const c_char,
+        u32,
+        *const f32,
+        *const f32,
+        *const u32,
+        usize,
+        u32,
+    ) -> BaStatus,
+    pub actor_channel_get: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        *const c_char,
+        f32,
+        *mut BaChannelValue,
+    ) -> BaStatus,
+    pub actor_channel_clear: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        *const c_char,
+    ) -> BaStatus,
+    pub actor_apply: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        *const c_char,
+        *const c_char,
+        f32,
+        u32,
+    ) -> BaStatus,
+    pub actor_bake: unsafe extern "C" fn(
+        u64,
+        *const c_char,
+        *const crate::BaActorBake,
+        *const c_char,
+    ) -> BaStatus,
+    pub actor_bake_clear: unsafe extern "C" fn(u64, *const c_char) -> BaStatus,
+    pub actor_bake_info:
+        unsafe extern "C" fn(u64, *const c_char, *mut crate::BaActorBakeInfo) -> BaStatus,
 }
 
 pub static BA_HOST_API: BaHostApi = BaHostApi {
@@ -1001,6 +1132,26 @@ pub static BA_HOST_API: BaHostApi = BaHostApi {
     scene_snow_stats: ba_scene_snow_stats,
     scene_snow_contact: ba_scene_snow_contact,
     snow_material: ba_snow_material,
+    scene_curves_uv: ba_scene_curves_uv,
+    curves_update: ba_curves_update,
+    curves_set_attribute: ba_curves_set_attribute,
+    scene_curves_shape: ba_scene_curves_shape,
+    ext_root: ba_ext_root,
+    ext_library: ba_ext_library,
+    actor_bind: ba_actor_bind,
+    actor_unbind: ba_actor_unbind,
+    actor_update: ba_actor_update,
+    actor_parts: ba_actor_parts,
+    actor_part: ba_actor_part,
+    actor_eval: ba_actor_eval,
+    actor_channel_set: ba_actor_channel_set,
+    actor_channel_keys: ba_actor_channel_keys,
+    actor_channel_get: ba_actor_channel_get,
+    actor_channel_clear: ba_actor_channel_clear,
+    actor_apply: ba_actor_apply,
+    actor_bake: ba_actor_bake,
+    actor_bake_clear: ba_actor_bake_clear,
+    actor_bake_info: ba_actor_bake_info,
 };
 
 #[unsafe(no_mangle)]
@@ -2035,14 +2186,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn host_api_vtable_covers_all_105_symbols_and_protects_live_scene() {
+    fn host_api_vtable_covers_every_symbol_and_protects_live_scene() {
         let api = unsafe { &*ba_host_api() };
         assert_eq!(api.abi_version, BA_HOST_ABI_VERSION);
         assert_eq!(api.struct_size as usize, size_of::<BaHostApi>());
-        // 8-byte header (abi_version + struct_size) + 250 function pointers.
+        // 8-byte header (abi_version + struct_size) + 270 function pointers.
         assert_eq!(
             size_of::<BaHostApi>(),
-            8 + 250 * size_of::<usize>(),
+            8 + 270 * size_of::<usize>(),
             "BaHostApi field count drifted from baku.h"
         );
 

@@ -277,6 +277,8 @@ fn status_name(code: i32) -> &'static str {
         4 => "BA_IO",
         5 => "BA_ENGINE",
         6 => "BA_PANIC",
+        // From hotload_shim.c: the program was compiled by a `ba` of another build.
+        100 => "BA_HOTLOAD_OTHER_BUILD",
         _ => "BA_ERROR",
     }
 }
@@ -955,8 +957,9 @@ pub fn handle_with_runtime(
                     let height = seq.get("height").and_then(Value::as_u64).unwrap_or(960) as u32;
                     let samples = seq.get("samples").and_then(Value::as_u64).unwrap_or(32) as u32;
                     let mut files = Vec::with_capacity(count as usize);
-                    for f in 0..count {
-                        let fp = out_dir.join(format!("frame_{:04}.png", f + 1));
+                    // A file is named after the scene frame it shows.
+                    for f in 1..=count {
+                        let fp = out_dir.join(format!("frame_{f:04}.png"));
                         ba_ffi::engine_render_still(
                             engine,
                             overlay,
