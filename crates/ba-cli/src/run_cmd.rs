@@ -13,34 +13,65 @@ use std::{
     time::Instant,
 };
 
-struct Opts {
-    script: String,
-    blood: bool,
-    inputs: Vec<PathBuf>,
-    root: Option<PathBuf>,
-    script_args: Vec<(String, String)>,
-    render: Option<PathBuf>,
-    preview: bool,
-    views: Option<String>,
-    rulers: bool,
-    at_frame: Option<u32>,
-    targets: Vec<String>,
-    steps: u32,
-    columns: u32,
-    size: Option<(u32, u32)>,
-    spp: Option<u32>,
-    device: String,
-    denoise: bool,
-    out_glb: Option<PathBuf>,
-    save_blend: Option<PathBuf>,
-    frames: Option<u32>,
-    frame_size: Option<(u32, u32)>,
-    frame_spp: Option<u32>,
-    out_dir: Option<PathBuf>,
-    qa: bool,
+pub(crate) struct Opts {
+    pub(crate) script: String,
+    pub(crate) blood: bool,
+    pub(crate) inputs: Vec<PathBuf>,
+    pub(crate) root: Option<PathBuf>,
+    pub(crate) script_args: Vec<(String, String)>,
+    pub(crate) render: Option<PathBuf>,
+    pub(crate) preview: bool,
+    pub(crate) views: Option<String>,
+    pub(crate) rulers: bool,
+    pub(crate) at_frame: Option<u32>,
+    pub(crate) targets: Vec<String>,
+    pub(crate) steps: u32,
+    pub(crate) columns: u32,
+    pub(crate) size: Option<(u32, u32)>,
+    pub(crate) spp: Option<u32>,
+    pub(crate) device: String,
+    pub(crate) denoise: bool,
+    pub(crate) out_glb: Option<PathBuf>,
+    pub(crate) save_blend: Option<PathBuf>,
+    pub(crate) frames: Option<u32>,
+    pub(crate) frame_size: Option<(u32, u32)>,
+    pub(crate) frame_spp: Option<u32>,
+    pub(crate) out_dir: Option<PathBuf>,
+    pub(crate) qa: bool,
 }
 
-fn parse_size(s: &str) -> Result<(u32, u32)> {
+impl Default for Opts {
+    fn default() -> Self {
+        Self {
+            script: String::new(),
+            blood: false,
+            inputs: Vec::new(),
+            root: None,
+            script_args: Vec::new(),
+            render: None,
+            preview: false,
+            views: None,
+            rulers: false,
+            at_frame: None,
+            targets: Vec::new(),
+            steps: 12,
+            columns: 0,
+            size: None,
+            spp: None,
+            device: "CPU".into(),
+            denoise: true,
+            out_glb: None,
+            save_blend: None,
+            frames: None,
+            frame_size: None,
+            frame_spp: None,
+            out_dir: None,
+            qa: true,
+        }
+    }
+}
+
+pub(crate) fn parse_size(s: &str) -> Result<(u32, u32)> {
     let (w, h) = s
         .split_once('x')
         .or_else(|| s.split_once('X'))
@@ -51,14 +82,15 @@ fn parse_size(s: &str) -> Result<(u32, u32)> {
     Ok((w, h))
 }
 
-fn parse_frame_arg(s: &str) -> Result<u32> {
+pub(crate) fn parse_frame_arg(s: &str) -> Result<u32> {
     let digits = s.strip_prefix('f').or_else(|| s.strip_prefix('F')).unwrap_or(s);
     digits
         .parse::<u32>()
         .context("error[BA404]: --at/--frame expects a non-negative frame integer (e.g. 6 or f6)")
 }
 
-use blood_compile::{parse_script_kv, parse_trailing_script_args};
+pub(crate) use blood_compile::parse_script_kv;
+use blood_compile::parse_trailing_script_args;
 
 fn parse_opts(args: &[String]) -> Result<Opts> {
     let mut opts = Opts {
@@ -229,9 +261,18 @@ impl EphemeralDaemonGuard {
 impl Drop for EphemeralDaemonGuard {
     fn drop(&mut self) {
         let mgr = self.paths.manager();
-        let _ = mgr.stop_with(&self.session_name, true);
+        let life_lock = mgr.life_lock_path(&self.session_name).ok();
+        let exited = match mgr.stop_with(&self.session_name, true) {
+            Ok(outcome) if !outcome.was_running || outcome.stopped => true,
+            _ => life_lock
+                .as_deref()
+                .is_some_and(|p| !ba_supervisor::probe(p).is_alive()),
+        };
+        if !exited {
+            return;
+        }
         let _ = session::tombstone(&self.paths, &self.session_name);
-        if let Ok(p) = mgr.life_lock_path(&self.session_name) {
+        if let Some(p) = life_lock {
             let _ = fs::remove_file(p);
         }
         if let Ok(p) = mgr.lock_path(&self.session_name) {
@@ -288,6 +329,130 @@ fn exec_blood(globals: &Globals, opts: Opts) -> std::result::Result<Value, CliEr
         text
     };
 
+    let needs_gpu = source_needs_gpu(&opts.device, &source_for_gpu_hint);
+    exec_blood_inner(globals, &cwd, opts, req_params, None, None, None, needs_gpu, t_all)
+}
+
+/// Source to retry on an ephemeral `ba-daemon` when a pre-compiled direct plugin
+/// is rejected with `BA_HOTLOAD_OTHER_BUILD` (for example, `BAKU_DAEMON_BIN`
+/// points to a static Rust `ba-daemon`).
+pub(crate) enum FallbackSource {
+    Path(PathBuf),
+    Code(String),
+}
+
+fn is_hotload_other_build(err: &CliError) -> bool {
+    err.details.as_ref().is_some_and(|d| {
+        d.get("status").and_then(Value::as_i64) == Some(100)
+            && d.get("entry_invoked").and_then(Value::as_bool) == Some(false)
+    })
+}
+
+fn is_untrusted_plugin_root(err: &CliError) -> bool {
+    err.code == "VALIDATION_ERROR"
+        && (err
+            .message
+            .contains("PERMISSION_DENIED: program.run refuses plugin")
+            || err.message.contains("trusted cache directory"))
+}
+
+fn apply_fallback_source(params: &mut Map<String, Value>, cwd: &Path, fb: &FallbackSource) {
+    params.remove("plugin");
+    match fb {
+        FallbackSource::Path(p) => {
+            params.insert("path".into(), json!(abs_path(cwd, p)));
+        }
+        FallbackSource::Code(c) => {
+            params.insert("code".into(), json!(c));
+        }
+    }
+}
+
+fn exchange_program_run_with_fallback(
+    scoped_globals: &Globals,
+    cwd: &Path,
+    mut req_params: Map<String, Value>,
+    allow_fallback: bool,
+    fallback: Option<&FallbackSource>,
+    expected_abi_tag: Option<u64>,
+) -> std::result::Result<(Value, bool), CliError> {
+    if allow_fallback && let Some(fb) = fallback {
+        use crate::host_bridge::{DirectHostProbe, cli_probe_direct_host};
+        let needs_source_fallback = match cli_probe_direct_host(scoped_globals) {
+            DirectHostProbe::Legacy => true,
+            DirectHostProbe::Direct(tag) => {
+                expected_abi_tag.is_some_and(|exp| exp != 0 && tag != exp)
+            }
+            DirectHostProbe::Unavailable | DirectHostProbe::AuthError(_) => false,
+        };
+        if needs_source_fallback {
+            apply_fallback_source(&mut req_params, cwd, fb);
+            let res = daemon_exchange(scoped_globals, "program.run", Value::Object(req_params))?;
+            return Ok((res, true));
+        }
+    }
+    let allow_socket_fallback = scoped_globals.socket.is_some() && fallback.is_some();
+    let retry_params = if (allow_fallback || allow_socket_fallback) && fallback.is_some() {
+        Some(req_params.clone())
+    } else {
+        None
+    };
+    match daemon_exchange(scoped_globals, "program.run", Value::Object(req_params)) {
+        Ok(res) => Ok((res, false)),
+        Err(err) => {
+            let should_retry = (allow_fallback && is_hotload_other_build(&err))
+                || (allow_socket_fallback && is_untrusted_plugin_root(&err));
+            if should_retry && let (Some(mut retry), Some(fb)) = (retry_params, fallback) {
+                apply_fallback_source(&mut retry, cwd, fb);
+                let res = daemon_exchange(scoped_globals, "program.run", Value::Object(retry))?;
+                Ok((res, true))
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn exec_compiled_blood(
+    globals: &Globals,
+    cwd: &Path,
+    opts: Opts,
+    compiled: blood_compile::CompiledBlood,
+    fallback: Option<&FallbackSource>,
+    expected_abi_tag: Option<u64>,
+    source_needs_gpu: bool,
+    t_all: Instant,
+) -> std::result::Result<Value, CliError> {
+    let mut req_params = Map::new();
+    req_params.insert("plugin".into(), json!(compiled.plugin_path));
+    let needs_gpu = opts.device != "CPU" || source_needs_gpu;
+    exec_blood_inner(
+        globals,
+        cwd,
+        opts,
+        req_params,
+        Some(&compiled),
+        fallback,
+        expected_abi_tag,
+        needs_gpu,
+        t_all,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec_blood_inner(
+    globals: &Globals,
+    cwd: &Path,
+    opts: Opts,
+    mut req_params: Map<String, Value>,
+    precompiled: Option<&blood_compile::CompiledBlood>,
+    fallback: Option<&FallbackSource>,
+    expected_abi_tag: Option<u64>,
+    needs_gpu: bool,
+    t_all: Instant,
+) -> std::result::Result<Value, CliError> {
+    let cwd = cwd.to_path_buf();
     let work_cwd = opts
         .root
         .as_deref()
@@ -377,7 +542,6 @@ fn exec_blood(globals: &Globals, opts: Opts) -> std::result::Result<Value, CliEr
     if !post_render.is_empty() {
         req_params.insert("post_render".into(), Value::Object(post_render));
     }
-    let req_value = Value::Object(req_params);
 
     let use_existing_daemon =
         globals.has_explicit_session() || globals.socket.is_some() || globals.daemon;
@@ -398,8 +562,7 @@ fn exec_blood(globals: &Globals, opts: Opts) -> std::result::Result<Value, CliEr
     } else {
         let slot_already_held =
             std::env::var_os("BA_GPU_SLOT_HELD").is_some_and(|s| !s.is_empty());
-        let gpu_guard = if source_needs_gpu(&opts.device, &source_for_gpu_hint) && !slot_already_held
-        {
+        let gpu_guard = if needs_gpu && !slot_already_held {
             crate::gpu_cmd::acquire(globals, "ba-run-blood")?
         } else {
             None
@@ -409,7 +572,14 @@ fn exec_blood(globals: &Globals, opts: Opts) -> std::result::Result<Value, CliEr
     };
 
     let session_name = scoped_globals.session_name();
-    let mut daemon_res = daemon_exchange(&scoped_globals, "program.run", req_value)?;
+    let (mut daemon_res, used_fallback) = exchange_program_run_with_fallback(
+        &scoped_globals,
+        &cwd,
+        req_params,
+        !use_existing_daemon,
+        fallback,
+        expected_abi_tag,
+    )?;
     let t_export = Instant::now();
     if let Some(ref glb) = abs_glb {
         daemon_exchange(&scoped_globals, "export.glb", json!({ "path": glb }))?;
@@ -422,16 +592,28 @@ fn exec_blood(globals: &Globals, opts: Opts) -> std::result::Result<Value, CliEr
         daemon_res["artifacts"]["blend"] = json!({ "path": blend, "bytes": bytes });
     }
     let export_ms = round2(t_export.elapsed().as_secs_f64() * 1000.0);
-    let cache_hit = daemon_res["cache_hit"].as_bool().unwrap_or(false);
-    let artifact_hash = daemon_res
-        .get("artifact_hash")
-        .cloned()
-        .unwrap_or_else(|| json!(""));
-    let plugin = daemon_res
-        .get("plugin")
-        .cloned()
-        .unwrap_or_else(|| json!(""));
-    let compile_ms = daemon_res["compile_ms"].as_f64().unwrap_or(0.0);
+    let (cache_hit, artifact_hash, plugin, compile_ms) =
+        if let Some(c) = precompiled.filter(|_| !used_fallback) {
+        (
+            c.cache_hit,
+            json!(c.artifact_hash),
+            json!(c.plugin_path),
+            c.compile_ms,
+        )
+    } else {
+        (
+            daemon_res["cache_hit"].as_bool().unwrap_or(false),
+            daemon_res
+                .get("artifact_hash")
+                .cloned()
+                .unwrap_or_else(|| json!("")),
+            daemon_res
+                .get("plugin")
+                .cloned()
+                .unwrap_or_else(|| json!("")),
+            daemon_res["compile_ms"].as_f64().unwrap_or(0.0),
+        )
+    };
     let dlopen_exec_ms = daemon_res["dlopen_exec_ms"].as_f64().unwrap_or(0.0);
     let sync_ms = daemon_res["sync_ms"].as_f64().unwrap_or(0.0);
     let flush_ms = daemon_res["flush_ms"].as_f64().unwrap_or(sync_ms);
@@ -527,6 +709,66 @@ pub(crate) fn exec_program_run_command(globals: &Globals, params: &Value) -> i32
         let raw_path = map["path"].as_str().unwrap();
         req_params.insert("path".into(), json!(abs_path(&cwd, Path::new(raw_path))));
     }
+    exec_program_run_inner(globals, &cwd, map, req_params, None, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn exec_program_run_with_plugin(
+    globals: &Globals,
+    cwd: &Path,
+    map: &Map<String, Value>,
+    plugin: Value,
+    has_plugin: bool,
+    compile_ms: f64,
+    cache_hit: bool,
+    fallback: Option<&FallbackSource>,
+    expected_abi_tag: Option<u64>,
+) -> i32 {
+    let mut req_params = Map::new();
+    req_params.insert("plugin".into(), plugin);
+    let override_meta = (!has_plugin).then_some((compile_ms, cache_hit));
+    let map_fallback = if !has_plugin && fallback.is_none() {
+        if let Some(p) = map
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            Some(FallbackSource::Path(PathBuf::from(p)))
+        } else {
+            map.get("code")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|c| FallbackSource::Code(c.to_owned()))
+        }
+    } else {
+        None
+    };
+    let effective_fallback = if has_plugin {
+        None
+    } else {
+        fallback.or(map_fallback.as_ref())
+    };
+    exec_program_run_inner(
+        globals,
+        cwd,
+        map,
+        req_params,
+        override_meta,
+        effective_fallback,
+        if has_plugin { None } else { expected_abi_tag },
+    )
+}
+
+fn exec_program_run_inner(
+    globals: &Globals,
+    cwd: &Path,
+    map: &Map<String, Value>,
+    mut req_params: Map<String, Value>,
+    override_meta: Option<(f64, bool)>,
+    fallback: Option<&FallbackSource>,
+    expected_abi_tag: Option<u64>,
+) -> i32 {
+    let cwd = cwd.to_path_buf();
 
     let work_cwd = map
         .get("cwd")
@@ -554,6 +796,9 @@ pub(crate) fn exec_program_run_command(globals: &Globals, params: &Value) -> i32
         if !abs_inputs.is_empty() {
             req_params.insert("inputs".into(), json!(abs_inputs));
         }
+    }
+    if let Some(args) = map.get("args") {
+        req_params.insert("args".into(), args.clone());
     }
     if let Some(post_render) = map.get("post_render") {
         req_params.insert("post_render".into(), post_render.clone());
@@ -612,8 +857,19 @@ pub(crate) fn exec_program_run_command(globals: &Globals, params: &Value) -> i32
         (scoped, Some(guard))
     };
 
-    match daemon_exchange(&scoped_globals, "program.run", Value::Object(req_params)) {
-        Ok(res) => {
+    match exchange_program_run_with_fallback(
+        &scoped_globals,
+        &cwd,
+        req_params,
+        !use_existing_daemon,
+        fallback,
+        expected_abi_tag,
+    ) {
+        Ok((mut res, used_fallback)) => {
+            if !used_fallback && let Some((compile_ms, cache_hit)) = override_meta {
+                res["compile_ms"] = json!(compile_ms);
+                res["cache_hit"] = json!(cache_hit);
+            }
             output::print_json(&res, globals.pretty);
             0
         }
